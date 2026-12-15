@@ -11,6 +11,7 @@ a Starship prompt with taste, and a Windows Terminal config that doesn't hurt to
 ![WSL](https://img.shields.io/badge/WSL-Ubuntu-E95420?logo=ubuntu&logoColor=white)
 ![PowerShell](https://img.shields.io/badge/PowerShell-5.1%20%2B%207-5391FE?logo=powershell&logoColor=white)
 ![Starship](https://img.shields.io/badge/prompt-Starship-DD0B78?logo=starship&logoColor=white)
+[![CI](https://github.com/sagar-kap/dotfiles/actions/workflows/ci.yml/badge.svg)](https://github.com/sagar-kap/dotfiles/actions/workflows/ci.yml)
 ![vibes](https://img.shields.io/badge/vibes-immaculate-8A2BE2)
 
 </div>
