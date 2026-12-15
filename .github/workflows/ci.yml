@@ -1,0 +1,72 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  pre-commit:
+    name: pre-commit hooks
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.x"
+      - uses: pre-commit/action@v3.0.1
+
+  powershell:
+    # update-all.ps1 is launched by update-all.bat as Windows PowerShell 5.1,
+    # and also has to work when run by hand in pwsh 7. Check it in both.
+    name: update-all.ps1 (${{ matrix.shell }})
+    runs-on: windows-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        shell: [powershell, pwsh]
+    defaults:
+      run:
+        shell: ${{ matrix.shell }}
+    env:
+      SCRIPT: dotfiles/updateWithPS/update-all.ps1
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Stays pure ASCII
+        # Windows PowerShell 5.1 reads a BOM-less .ps1 in the ANSI code page,
+        # so a single emoji turns into mojibake or breaks parsing.
+        run: |
+          $bytes = [IO.File]::ReadAllBytes($env:SCRIPT)
+          $bad = @($bytes | Where-Object { $_ -gt 127 }).Count
+          if ($bad -gt 0) { throw "$env:SCRIPT has $bad non-ASCII bytes. Keep it pure ASCII." }
+          Write-Host "OK: pure ASCII ($($bytes.Count) bytes)"
+
+      - name: Parses
+        run: |
+          $tokens = $null; $errors = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile(
+            (Resolve-Path $env:SCRIPT).Path, [ref]$tokens, [ref]$errors)
+          if ($errors) {
+            $errors | ForEach-Object { Write-Host "line $($_.Extent.StartLineNumber): $($_.Message)" }
+            throw "$($errors.Count) parse error(s) in $env:SCRIPT"
+          }
+          Write-Host "OK: parses under PowerShell $($PSVersionTable.PSVersion)"
+
+      - name: PSScriptAnalyzer
+        run: |
+          Set-PSRepository PSGallery -InstallationPolicy Trusted
+          Install-Module PSScriptAnalyzer -Scope CurrentUser -Force
+          $findings = Invoke-ScriptAnalyzer -Path $env:SCRIPT -Settings ./PSScriptAnalyzerSettings.psd1
+          $findings | Format-Table -AutoSize RuleName, Severity, Line, Message | Out-String -Width 200 | Write-Host
+          if ($findings) { throw "PSScriptAnalyzer reported $(@($findings).Count) finding(s)" }
+          Write-Host "OK: no PSScriptAnalyzer findings"
