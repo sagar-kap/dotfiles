@@ -78,4 +78,7 @@ scratch
 !**/.local/bin/git-clean
 
 **/tmux/plugins/**/*
+# Task runner cache
+.task/
+
 # End of https://www.toptal.com/developers/gitignore/api/powershell,visualstudiocode,vim,git

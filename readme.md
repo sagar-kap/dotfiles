@@ -23,6 +23,7 @@ a Starship prompt with taste, and a Windows Terminal config that doesn't hurt to
 | File | What it does |
 | --- | --- |
 | [`dotfiles/updateWithPS/update-all.ps1`](dotfiles/updateWithPS/update-all.ps1) | Updates Windows **and** WSL in one run, then shows a scoreboard |
+| [`dotfiles/updateWithPS/wsl-update.sh`](dotfiles/updateWithPS/wsl-update.sh) | The Linux half: apt, nvm and Homebrew, run inside WSL |
 | [`dotfiles/updateWithPS/update-all.bat`](dotfiles/updateWithPS/update-all.bat) | Double-click launcher, because Windows won't run a `.ps1` by double-click |
 | [`dotfiles/starship.toml`](dotfiles/starship.toml) | The prompt: OS icon, `user @ host`, directory, git branch and status |
 | [`dotfiles/windows-terminal-settings.json`](dotfiles/windows-terminal-settings.json) | Windows Terminal: BirdsOfParadise colours, CaskaydiaCove Nerd Font, Ubuntu as the default profile |
@@ -73,7 +74,8 @@ One failing step never takes the rest down with it. The run ends with a scoreboa
 
 ### Setup
 
-1. Put `update-all.bat` and `update-all.ps1` in the same folder, for example `C:\updateWithPS`.
+1. Put all three files from `dotfiles/updateWithPS/` (`update-all.bat`, `update-all.ps1` and `wsl-update.sh`)
+   in one folder, for example `C:\updateWithPS`.
 2. Optional, but it's the move: pin a shortcut to `update-all.bat` on your desktop.
 3. Double-click it. `sudo` will ask for your WSL password once.
 
@@ -120,6 +122,21 @@ task   # installs the pre-commit and commit-msg hooks
 
 Commits are linted by [crisp](https://github.com/Weburz/crisp): Conventional Commits, and the subject
 line has to be **50 characters or less**. It's strict, so keep it short.
+
+**Adding a step to update-all?** Add one entry to the `$steps` table in `update-all.ps1`: a name, a
+vibe and an action. The counter, progress bar and scoreboard pick it up on their own.
+
+**CI** runs on every PR, and `main` only accepts PRs that pass it:
+
+| Check | What it checks |
+| --- | --- |
+| pre-commit hooks | whitespace, YAML, private keys, and **shellcheck** on `wsl-update.sh` |
+| update-all.ps1 (powershell) | under Windows PowerShell 5.1: pure ASCII, parses, PSScriptAnalyzer |
+| update-all.ps1 (pwsh) | the same, under PowerShell 7 |
+
+Dependabot keeps the GitHub Actions and pre-commit hooks up to date with monthly PRs.
+
+Licensed under [MIT](LICENSE).
 
 ---
 
