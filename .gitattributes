@@ -26,3 +26,6 @@
 *.vim text eol=lf
 .vimrc text eol=lf
 .gvimrc text eol=lf
+
+# Shell scripts run inside WSL: always LF, even in a Windows checkout
+*.sh text eol=lf

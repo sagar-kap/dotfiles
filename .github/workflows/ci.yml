@@ -65,7 +65,8 @@ jobs:
       - name: PSScriptAnalyzer
         run: |
           Set-PSRepository PSGallery -InstallationPolicy Trusted
-          Install-Module PSScriptAnalyzer -Scope CurrentUser -Force
+          # Pinned so a new analyzer release can't fail CI out of nowhere.
+          Install-Module PSScriptAnalyzer -RequiredVersion 1.25.0 -Scope CurrentUser -Force
           $findings = Invoke-ScriptAnalyzer -Path $env:SCRIPT -Settings ./PSScriptAnalyzerSettings.psd1
           $findings | Format-Table -AutoSize RuleName, Severity, Line, Message | Out-String -Width 200 | Write-Host
           if ($findings) { throw "PSScriptAnalyzer reported $(@($findings).Count) finding(s)" }
