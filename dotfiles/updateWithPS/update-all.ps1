@@ -2,18 +2,23 @@
 # update-all.ps1
 #
 # A maintenance script that updates all package managers and tools across
-# both Windows and WSL Ubuntu in one run.
+# both Windows and WSL Ubuntu in one run -- with a little style.
 #
 # What it updates:
 #   - PowerShell 7 (pwsh) via winget
 #   - Scoop buckets (package index)
 #   - All Scoop-installed apps (includes Node.js on Windows)
+#   - Global npm packages on Windows (e.g. opencode, installed with npm -g)
 #   - WSL Ubuntu packages (apt upgrade + dist-upgrade)
 #   - Node.js LTS in WSL (via nvm)
 #   - Homebrew packages in WSL (brew upgrade, if installed)
 #
 # It also checks if a new Ubuntu release is available and reminds
 # you to upgrade manually if so.
+#
+# Every step is timed, and one failing step never stops the rest: you get a
+# scoreboard at the end showing what passed, what was skipped and what needs
+# a look.
 #
 # Usage:
 #   Double-click update-all.bat  (recommended)
@@ -23,6 +28,12 @@
 # Notes:
 #   - This script runs as Windows PowerShell 5.1 when launched via .bat.
 #     pwsh 7 version is read by spawning a fresh subprocess after winget.
+#   - Keep this file pure ASCII. Windows PowerShell 5.1 reads a .ps1 without
+#     a BOM in the legacy ANSI code page, so emoji or box-drawing characters
+#     would turn into mojibake (or break parsing).
+#   - Step output is never captured, only streamed: winget/apt progress bars
+#     and sudo password prompts behave exactly as if run by hand. Each step
+#     reports its result through $script:StepStatus instead.
 #   - The WSL bash script is written to a temp file inside WSL and then
 #     executed. This keeps stdin free so sudo can prompt for a password
 #     normally, while also avoiding all CRLF/quoting/escaping issues.
@@ -35,49 +46,156 @@
 # ==============================================================================
 
 
+# --- Stage setup --------------------------------------------------------------
+
+$script:Results    = @()
+$script:StepNo     = 0
+$script:TotalSteps = 7
+$script:StepStatus = 'OK'
+$script:StepNote   = ''
+$runClock          = [Diagnostics.Stopwatch]::StartNew()
+$originalTitle     = $Host.UI.RawUI.WindowTitle
+
+# Runs one step: prints a header, times it, and records how it went.
+# The action reports a non-OK result by setting $script:StepStatus
+# (OK / SKIP / WARN / FAIL) and optionally $script:StepNote.
+function Invoke-Step {
+    param(
+        [string]$Name,
+        [scriptblock]$Action
+    )
+
+    $script:StepNo++
+    $script:StepStatus = 'OK'
+    $script:StepNote   = ''
+    $Host.UI.RawUI.WindowTitle = "update-all  [$($script:StepNo)/$($script:TotalSteps)]  $Name"
+
+    Write-Host ""
+    Write-Host ("  [{0}/{1}] " -f $script:StepNo, $script:TotalSteps) -ForegroundColor Black -BackgroundColor Cyan -NoNewline
+    Write-Host " $Name" -ForegroundColor Cyan
+    Write-Host ("  " + ("-" * 64)) -ForegroundColor DarkGray
+
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    try {
+        . $Action
+    } catch {
+        $script:StepStatus = 'FAIL'
+        $script:StepNote   = $_.Exception.Message
+        Write-Host "  !! $($_.Exception.Message)" -ForegroundColor Red
+    }
+    $clock.Stop()
+
+    $script:Results += [pscustomobject]@{
+        Step     = $Name
+        Status   = $script:StepStatus
+        Seconds  = [math]::Round($clock.Elapsed.TotalSeconds, 1)
+        Note     = $script:StepNote
+    }
+}
+
+function Test-Command {
+    param([string]$Name)
+    [bool](Get-Command $Name -ErrorAction SilentlyContinue)
+}
+
+
+# --- Banner -------------------------------------------------------------------
+
+$banner = @'
+   _   _ ____  ____    _  _____ _____       _    _     _
+  | | | |  _ \|  _ \  / \|_   _| ____|     / \  | |   | |
+  | | | | |_) | | | |/ _ \ | | |  _| _____ / _ \ | |   | |
+  | |_| |  __/| |_| / ___ \| | | |__|_____/ ___ \| |___| |___
+   \___/|_|   |____/_/   \_\_| |_____|   /_/   \_\_____|_____|
+'@
+
+$bannerColors = @('Magenta', 'Magenta', 'Cyan', 'Cyan', 'Blue')
+$bannerLines  = $banner -split "`r?`n"
+Clear-Host
+Write-Host ""
+for ($i = 0; $i -lt $bannerLines.Count; $i++) {
+    Write-Host $bannerLines[$i] -ForegroundColor $bannerColors[$i % $bannerColors.Count]
+}
+Write-Host ""
+Write-Host ("   Windows + WSL, one double-click.   {0}  |  {1}" -f $env:COMPUTERNAME, (Get-Date -Format 'ddd dd MMM yyyy, HH:mm')) -ForegroundColor DarkGray
+
+
 # --- PowerShell ---------------------------------------------------------------
 #
 # Upgrades pwsh 7 via winget (the standard install path for most users).
 # The running session is Windows PowerShell 5.1 when launched via .bat, so
 # we read the pwsh 7 version by spawning a fresh subprocess before and after.
 
-Write-Host "`n==> Checking PowerShell 7 (pwsh) version..." -ForegroundColor Cyan
+Invoke-Step 'PowerShell 7 (winget)' {
+    $psBefore = & pwsh -NoProfile -Command '$PSVersionTable.PSVersion.ToString()' 2>$null
+    if ($psBefore) {
+        Write-Host "   Current pwsh: $psBefore" -ForegroundColor Gray
+    } else {
+        Write-Host "   pwsh not found -- it may not be installed yet." -ForegroundColor Yellow
+    }
 
-$psBefore = & pwsh -NoProfile -Command '$PSVersionTable.PSVersion.ToString()' 2>$null
-if ($psBefore) {
-    Write-Host "   Current pwsh: $psBefore" -ForegroundColor Gray
-} else {
-    Write-Host "   pwsh not found -- it may not be installed yet." -ForegroundColor Yellow
-}
+    winget upgrade --id Microsoft.PowerShell --silent --accept-source-agreements --accept-package-agreements
+    $wingetExit = $LASTEXITCODE
 
-Write-Host "`n==> Updating PowerShell 7 via winget..." -ForegroundColor Cyan
-winget upgrade --id Microsoft.PowerShell --silent --accept-source-agreements --accept-package-agreements
+    $psAfter = & pwsh -NoProfile -Command '$PSVersionTable.PSVersion.ToString()' 2>$null
+    if ($psAfter -and $psBefore -and ($psAfter -ne $psBefore)) {
+        Write-Host "   Updated: $psBefore -> $psAfter" -ForegroundColor Green
+        Write-Host "   Restart this terminal to use the new version." -ForegroundColor Yellow
+        $script:StepNote = "$psBefore -> $psAfter"
+    } elseif ($psAfter) {
+        Write-Host "   PowerShell 7 is up to date ($psAfter)." -ForegroundColor Green
+        $script:StepNote = "already $psAfter"
+    }
 
-$psAfter = & pwsh -NoProfile -Command '$PSVersionTable.PSVersion.ToString()' 2>$null
-if ($psAfter -and $psBefore -and ($psAfter -ne $psBefore)) {
-    Write-Host "   Updated: $psBefore -> $psAfter" -ForegroundColor Green
-    Write-Host "   Restart this terminal to use the new version." -ForegroundColor Yellow
-} elseif ($psAfter) {
-    Write-Host "   PowerShell 7 is up to date ($psAfter)." -ForegroundColor Green
+    # 0x8A15002B (-1978335189) = "no applicable upgrade": that's a win, not an error.
+    if ($wingetExit -ne 0 -and $wingetExit -ne -1978335189 -and -not $psAfter) {
+        $script:StepStatus = 'WARN'
+        $script:StepNote   = "winget exit code $wingetExit"
+    }
 }
 
 
 # --- Scoop --------------------------------------------------------------------
 
-# Refresh bucket manifests so Scoop knows about the latest available versions
-Write-Host "`n==> Updating Scoop buckets..." -ForegroundColor Cyan
-scoop update
+Invoke-Step 'Scoop buckets' {
+    if (-not (Test-Command 'scoop')) { $script:StepStatus = 'SKIP'; $script:StepNote = 'scoop not installed'; return }
+    # Refresh bucket manifests so Scoop knows about the latest available versions
+    scoop update
+}
 
-# Update all installed Scoop apps
-Write-Host "`n==> Updating all Scoop apps..." -ForegroundColor Cyan
-scoop update *
+Invoke-Step 'Scoop apps' {
+    if (-not (Test-Command 'scoop')) { $script:StepStatus = 'SKIP'; $script:StepNote = 'scoop not installed'; return }
+    # Update all installed Scoop apps
+    scoop update *
+}
 
-# Remove old versions of apps that were updated (frees disk space)
-Write-Host "`n==> Cleaning up old Scoop versions..." -ForegroundColor Cyan
-scoop cleanup *
+Invoke-Step 'Scoop cleanup' {
+    if (-not (Test-Command 'scoop')) { $script:StepStatus = 'SKIP'; $script:StepNote = 'scoop not installed'; return }
+    # Remove old versions of apps that were updated (frees disk space)
+    scoop cleanup *
+    # Clear the download cache (installers Scoop kept after installing)
+    scoop cache rm *
+}
 
-# Clear the download cache (installers Scoop kept after installing)
-scoop cache rm *
+
+# --- Global npm packages (Windows) --------------------------------------------
+#
+# `scoop update *` upgrades Node.js itself, but never the packages installed
+# into it with `npm install -g` (opencode, etc.). Those stay frozen at their
+# first-install version unless updated here.
+
+Invoke-Step 'Global npm packages (Windows)' {
+    if (-not (Test-Command 'npm')) { $script:StepStatus = 'SKIP'; $script:StepNote = 'npm not on PATH'; return }
+
+    Write-Host "   Outdated before update:" -ForegroundColor Gray
+    # `npm outdated` exits 1 when it finds something; that's expected here.
+    npm outdated -g
+    npm update -g
+    if ($LASTEXITCODE -ne 0) {
+        $script:StepStatus = 'WARN'
+        $script:StepNote   = "npm exit code $LASTEXITCODE"
+    }
+}
 
 
 # --- WSL Ubuntu ---------------------------------------------------------------
@@ -98,9 +216,6 @@ scoop cache rm *
 #   7. nvm use --lts            -- switch to it
 #   8. brew update/upgrade/cleanup -- skipped gracefully if not installed
 
-Write-Host "`n==> Updating WSL Ubuntu (apt + nvm + brew)..." -ForegroundColor Cyan
-
-# Write the bash script into WSL via a single piped echo.
 # Single-quoted @' '@ means PowerShell does zero interpolation.
 $wslScript = @'
 #!/bin/bash
@@ -145,14 +260,22 @@ else
 fi
 '@
 
-# Write script to a temp file inside WSL, run it, then clean up.
-# --cd ~ starts each invocation in the Linux home directory. Without it WSL
-# tries to translate the launching Windows CWD (e.g. C:\updateWithPS) into
-# /mnt/c/updateWithPS and chdir there, which prints a harmless but noisy
-# "chdir(...) failed 5" (access denied) before falling back to home.
-$wslScript | wsl -d Ubuntu --cd ~ -- bash -c "tr -d '\r' > /tmp/wsl-update.sh && chmod +x /tmp/wsl-update.sh"
-wsl -d Ubuntu --cd ~ -- bash /tmp/wsl-update.sh
-wsl -d Ubuntu --cd ~ -- bash -c "rm /tmp/wsl-update.sh"
+Invoke-Step 'WSL Ubuntu (apt + nvm + brew)' {
+    # Write script to a temp file inside WSL, run it, then clean up.
+    # --cd ~ starts each invocation in the Linux home directory. Without it WSL
+    # tries to translate the launching Windows CWD (e.g. C:\updateWithPS) into
+    # /mnt/c/updateWithPS and chdir there, which prints a harmless but noisy
+    # "chdir(...) failed 5" (access denied) before falling back to home.
+    $wslScript | wsl -d Ubuntu --cd ~ -- bash -c "tr -d '\r' > /tmp/wsl-update.sh && chmod +x /tmp/wsl-update.sh"
+    wsl -d Ubuntu --cd ~ -- bash /tmp/wsl-update.sh
+    $wslExit = $LASTEXITCODE
+    wsl -d Ubuntu --cd ~ -- bash -c "rm -f /tmp/wsl-update.sh"
+
+    if ($wslExit -ne 0) {
+        $script:StepStatus = 'FAIL'
+        $script:StepNote   = "bash exit code $wslExit (scroll up for the apt/nvm error)"
+    }
+}
 
 
 # --- Ubuntu Release Check -----------------------------------------------------
@@ -161,18 +284,66 @@ wsl -d Ubuntu --cd ~ -- bash -c "rm /tmp/wsl-update.sh"
 # Does NOT upgrade automatically -- release upgrades are interactive and
 # can break things, so this just notifies you to do it manually when ready.
 
-Write-Host "`n==> Checking for new Ubuntu release..." -ForegroundColor Cyan
+Invoke-Step 'Ubuntu release check' {
+    $releaseCheck = wsl -d Ubuntu --cd ~ -- bash -c "sudo do-release-upgrade -c 2>&1"
 
-$releaseCheck = wsl -d Ubuntu --cd ~ -- bash -c "sudo do-release-upgrade -c 2>&1"
-
-if ($releaseCheck -match "New release") {
-    Write-Host "!! A new Ubuntu release is available. Upgrade manually when ready:" -ForegroundColor Yellow
-    Write-Host "   wsl -d Ubuntu -- sudo do-release-upgrade" -ForegroundColor Yellow
-} else {
-    Write-Host "   Ubuntu is up to date (no new release available)." -ForegroundColor Green
+    if ($releaseCheck -match "New release") {
+        Write-Host "   !! A new Ubuntu release is available. Upgrade manually when ready:" -ForegroundColor Yellow
+        Write-Host "      wsl -d Ubuntu -- sudo do-release-upgrade" -ForegroundColor Yellow
+        $script:StepStatus = 'WARN'
+        $script:StepNote   = 'new release available -- upgrade by hand'
+    } else {
+        Write-Host "   Ubuntu is up to date (no new release available)." -ForegroundColor Green
+    }
 }
 
 
-# --- Done ---------------------------------------------------------------------
+# --- Scoreboard ---------------------------------------------------------------
 
-Write-Host "`n==> All done!" -ForegroundColor Green
+$runClock.Stop()
+$Host.UI.RawUI.WindowTitle = $originalTitle
+
+$statusStyle = @{
+    OK   = @{ Label = '  OK  '; Color = 'Green'    }
+    SKIP = @{ Label = ' SKIP '; Color = 'DarkGray' }
+    WARN = @{ Label = ' WARN '; Color = 'Yellow'   }
+    FAIL = @{ Label = ' FAIL '; Color = 'Red'      }
+}
+
+Write-Host ""
+Write-Host ""
+Write-Host "  SCOREBOARD" -ForegroundColor Magenta
+Write-Host ("  " + ("=" * 64)) -ForegroundColor DarkGray
+foreach ($r in $script:Results) {
+    $style = $statusStyle[$r.Status]
+    Write-Host "  [" -NoNewline -ForegroundColor DarkGray
+    Write-Host $style.Label -NoNewline -ForegroundColor $style.Color
+    Write-Host "] " -NoNewline -ForegroundColor DarkGray
+    Write-Host ("{0,-32}" -f $r.Step) -NoNewline
+    Write-Host ("{0,7}s" -f $r.Seconds) -NoNewline -ForegroundColor DarkGray
+    if ($r.Note) { Write-Host "   $($r.Note)" -ForegroundColor DarkGray } else { Write-Host "" }
+}
+Write-Host ("  " + ("=" * 64)) -ForegroundColor DarkGray
+
+$elapsed  = $runClock.Elapsed
+$failures = @($script:Results | Where-Object { $_.Status -eq 'FAIL' }).Count
+$warnings = @($script:Results | Where-Object { $_.Status -eq 'WARN' }).Count
+Write-Host ("  Total time: {0}m {1:00}s" -f [math]::Floor($elapsed.TotalMinutes), $elapsed.Seconds) -ForegroundColor Gray
+Write-Host ""
+
+if ($failures -gt 0) {
+    Write-Host "  $failures step(s) failed. Scroll up, read the red, fix, re-run." -ForegroundColor Red
+} elseif ($warnings -gt 0) {
+    Write-Host "  Done, with $warnings thing(s) worth a look above." -ForegroundColor Yellow
+} else {
+    $hype = @(
+        'Everything is fresh. Unreal aura.',
+        'Patched, polished, and dangerously up to date.',
+        'Zero outdated packages. Main character energy.',
+        'Fresh like a clean install, minus the reinstall.',
+        'All green. Your machine is in its prime era.',
+        'Updated everything. No notes. Absolute cinema.'
+    )
+    Write-Host ("  " + ($hype | Get-Random)) -ForegroundColor Green
+}
+Write-Host ""
