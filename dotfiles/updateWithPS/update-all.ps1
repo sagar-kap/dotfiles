@@ -23,6 +23,11 @@
 # what needs a look (MID) and what failed (FLOP), plus an aura score:
 # +1000 per ATE, -200 per MID, -1000 per FLOP.
 #
+# Files (keep all three in one folder, e.g. C:\updateWithPS):
+#   update-all.bat   double-click launcher
+#   update-all.ps1   this script: the Windows steps and the show
+#   wsl-update.sh    the Linux steps, run inside WSL Ubuntu
+#
 # Usage:
 #   Double-click update-all.bat  (recommended)
 #   OR from a PowerShell terminal:
@@ -37,13 +42,11 @@
 #   - Step output is never captured, only streamed: winget/apt progress bars
 #     and sudo password prompts behave exactly as if run by hand. Each step
 #     reports its result through $script:StepStatus instead.
-#   - The WSL bash script is written to a temp file inside WSL and then
-#     executed. This keeps stdin free so sudo can prompt for a password
-#     normally, while also avoiding all CRLF/quoting/escaping issues.
-#   - The single-quoted PowerShell here-string @' '@ ensures zero
-#     interpolation -- $PATH, $(), etc. reach bash exactly as written.
-#   - The Ubuntu Pro / ESM advertisement is suppressed permanently on first
-#     run by disabling two systemd services. These calls are idempotent.
+#   - The steps live in one table ($steps). Add a step there and the
+#     counter, progress bar and scoreboard pick it up automatically.
+#   - The Linux half lives in wsl-update.sh next to this file, so shellcheck
+#     can lint it. It's copied into WSL as a temp file and executed, which
+#     keeps stdin free so sudo can prompt for a password normally.
 #   - Homebrew steps are skipped gracefully if brew is not installed.
 #   - Ubuntu release upgrades are intentionally NOT automated.
 # ==============================================================================
@@ -53,7 +56,7 @@
 
 $script:Results    = @()
 $script:StepNo     = 0
-$script:TotalSteps = 7
+$script:TotalSteps = 0     # set from the step table
 $script:StepStatus = 'OK'
 $script:StepNote   = ''
 $runClock          = [Diagnostics.Stopwatch]::StartNew()
@@ -169,6 +172,161 @@ function Test-Command {
 }
 
 
+# --- The steps ----------------------------------------------------------------
+#
+# Every step is one entry: Name, Vibe (the quip under its header) and Action.
+# Order here is run order, and the step count comes from this table, so the
+# [n/N] counter and the progress bar can never drift. To add a step, add an
+# entry. That's it.
+#
+# An Action reports a non-OK result by setting $script:StepStatus
+# (SKIP / WARN / FAIL) and optionally $script:StepNote.
+
+$steps = @(
+
+    # Upgrades pwsh 7 via winget (the standard install path for most users).
+    # The running session is Windows PowerShell 5.1 when launched via .bat, so
+    # we read the pwsh 7 version by spawning a fresh subprocess before and after.
+    @{
+        Name   = 'PowerShell 7 (winget)'
+        Vibe   = 'checking if pwsh is still him'
+        Action = {
+            $psBefore = & pwsh -NoProfile -Command '$PSVersionTable.PSVersion.ToString()' 2>$null
+            if ($psBefore) {
+                Write-Host "   Current pwsh: $psBefore" -ForegroundColor Gray
+            } else {
+                Write-Host "   pwsh not found -- it may not be installed yet." -ForegroundColor Yellow
+            }
+
+            winget upgrade --id Microsoft.PowerShell --silent --accept-source-agreements --accept-package-agreements
+            $wingetExit = $LASTEXITCODE
+
+            $psAfter = & pwsh -NoProfile -Command '$PSVersionTable.PSVersion.ToString()' 2>$null
+            if ($psAfter -and $psBefore -and ($psAfter -ne $psBefore)) {
+                Write-Host "   Updated: $psBefore -> $psAfter" -ForegroundColor Green
+                Write-Host "   Restart this terminal to use the new version." -ForegroundColor Yellow
+                $script:StepNote = "$psBefore -> $psAfter"
+            } elseif ($psAfter) {
+                Write-Host "   PowerShell 7 is up to date ($psAfter)." -ForegroundColor Green
+                $script:StepNote = "already $psAfter"
+            }
+
+            # 0x8A15002B (-1978335189) = "no applicable upgrade": that's a win, not an error.
+            if ($wingetExit -ne 0 -and $wingetExit -ne -1978335189 -and -not $psAfter) {
+                $script:StepStatus = 'WARN'
+                $script:StepNote   = "winget exit code $wingetExit"
+            }
+        }
+    }
+
+    # Refresh bucket manifests so Scoop knows about the latest available versions.
+    @{
+        Name   = 'Scoop buckets'
+        Vibe   = 'refreshing the plug'
+        Action = {
+            if (-not (Test-Command 'scoop')) { $script:StepStatus = 'SKIP'; $script:StepNote = 'scoop not installed'; return }
+            scoop update
+        }
+    }
+
+    # Update all installed Scoop apps (includes Node.js on Windows).
+    @{
+        Name   = 'Scoop apps'
+        Vibe   = 'every app getting a glow-up'
+        Action = {
+            if (-not (Test-Command 'scoop')) { $script:StepStatus = 'SKIP'; $script:StepNote = 'scoop not installed'; return }
+            scoop update *
+        }
+    }
+
+    # Remove old versions of updated apps and the installer cache.
+    @{
+        Name   = 'Scoop cleanup'
+        Vibe   = 'throwing out the old fits'
+        Action = {
+            if (-not (Test-Command 'scoop')) { $script:StepStatus = 'SKIP'; $script:StepNote = 'scoop not installed'; return }
+            scoop cleanup *
+            scoop cache rm *
+        }
+    }
+
+    # `scoop update *` upgrades Node.js itself, but never the packages installed
+    # into it with `npm install -g` (opencode, etc.). Those stay frozen at their
+    # first-install version unless updated here.
+    @{
+        Name   = 'Global npm packages (Windows)'
+        Vibe   = 'un-fossilising your npm -g packages'
+        Action = {
+            if (-not (Test-Command 'npm')) { $script:StepStatus = 'SKIP'; $script:StepNote = 'npm not on PATH'; return }
+
+            Write-Host "   Outdated before update:" -ForegroundColor Gray
+            # `npm outdated` exits 1 when it finds something; that's expected here.
+            npm outdated -g
+            npm update -g
+            if ($LASTEXITCODE -ne 0) {
+                $script:StepStatus = 'WARN'
+                $script:StepNote   = "npm exit code $LASTEXITCODE"
+            }
+        }
+    }
+
+    # Runs wsl-update.sh (apt + nvm + brew, see that file) inside Ubuntu.
+    # It's copied to /tmp/wsl-update.sh, run as a file and deleted. Running a
+    # file (rather than piping into bash) keeps stdin on the terminal so sudo
+    # can prompt for a password normally; `tr -d '\r'` makes it immune to
+    # CRLF line endings from a Windows checkout.
+    #
+    # --cd ~ starts each invocation in the Linux home directory. Without it WSL
+    # tries to translate the launching Windows CWD (e.g. C:\updateWithPS) into
+    # /mnt/c/updateWithPS and chdir there, which prints a harmless but noisy
+    # "chdir(...) failed 5" (access denied) before falling back to home.
+    @{
+        Name   = 'WSL Ubuntu (apt + nvm + brew)'
+        Vibe   = 'the Linux side hits the gym (sudo may ask for your password, not sus)'
+        Action = {
+            $wslScriptPath = Join-Path $PSScriptRoot 'wsl-update.sh'
+            if (-not (Test-Path $wslScriptPath)) {
+                $script:StepStatus = 'FAIL'
+                $script:StepNote   = 'wsl-update.sh is missing -- keep it next to update-all.ps1'
+                return
+            }
+
+            Get-Content -Raw $wslScriptPath | wsl -d Ubuntu --cd ~ -- bash -c "tr -d '\r' > /tmp/wsl-update.sh && chmod +x /tmp/wsl-update.sh"
+            wsl -d Ubuntu --cd ~ -- bash /tmp/wsl-update.sh
+            $wslExit = $LASTEXITCODE
+            wsl -d Ubuntu --cd ~ -- bash -c "rm -f /tmp/wsl-update.sh"
+
+            if ($wslExit -ne 0) {
+                $script:StepStatus = 'FAIL'
+                $script:StepNote   = "bash exit code $wslExit (scroll up for the apt/nvm error)"
+            }
+        }
+    }
+
+    # Checks if a new Ubuntu release is available (e.g. 22.04 -> 24.04).
+    # Does NOT upgrade automatically -- release upgrades are interactive and
+    # can break things, so this just tells you to do it by hand when ready.
+    @{
+        Name   = 'Ubuntu release check'
+        Vibe   = 'is there a new Ubuntu era?'
+        Action = {
+            $releaseCheck = wsl -d Ubuntu --cd ~ -- bash -c "sudo do-release-upgrade -c 2>&1"
+
+            if ($releaseCheck -match "New release") {
+                Write-Host "   !! A new Ubuntu release is available. Upgrade manually when ready:" -ForegroundColor Yellow
+                Write-Host "      wsl -d Ubuntu -- sudo do-release-upgrade" -ForegroundColor Yellow
+                $script:StepStatus = 'WARN'
+                $script:StepNote   = 'new release available -- upgrade by hand'
+            } else {
+                Write-Host "   Ubuntu is up to date (no new release available)." -ForegroundColor Green
+            }
+        }
+    }
+)
+
+$script:TotalSteps = $steps.Count
+
+
 # --- Banner -------------------------------------------------------------------
 
 $banner = @'
@@ -198,181 +356,10 @@ Write-Typed "   $($script:TotalSteps) steps. Windows + WSL. Zero crumbs left beh
 Write-Host ("   {0}  |  {1}" -f $env:COMPUTERNAME, (Get-Date -Format 'ddd dd MMM yyyy, HH:mm')) -ForegroundColor DarkGray
 
 
-# --- PowerShell ---------------------------------------------------------------
-#
-# Upgrades pwsh 7 via winget (the standard install path for most users).
-# The running session is Windows PowerShell 5.1 when launched via .bat, so
-# we read the pwsh 7 version by spawning a fresh subprocess before and after.
+# --- Run it -------------------------------------------------------------------
 
-Invoke-Step 'PowerShell 7 (winget)' -Vibe 'checking if pwsh is still him' {
-    $psBefore = & pwsh -NoProfile -Command '$PSVersionTable.PSVersion.ToString()' 2>$null
-    if ($psBefore) {
-        Write-Host "   Current pwsh: $psBefore" -ForegroundColor Gray
-    } else {
-        Write-Host "   pwsh not found -- it may not be installed yet." -ForegroundColor Yellow
-    }
-
-    winget upgrade --id Microsoft.PowerShell --silent --accept-source-agreements --accept-package-agreements
-    $wingetExit = $LASTEXITCODE
-
-    $psAfter = & pwsh -NoProfile -Command '$PSVersionTable.PSVersion.ToString()' 2>$null
-    if ($psAfter -and $psBefore -and ($psAfter -ne $psBefore)) {
-        Write-Host "   Updated: $psBefore -> $psAfter" -ForegroundColor Green
-        Write-Host "   Restart this terminal to use the new version." -ForegroundColor Yellow
-        $script:StepNote = "$psBefore -> $psAfter"
-    } elseif ($psAfter) {
-        Write-Host "   PowerShell 7 is up to date ($psAfter)." -ForegroundColor Green
-        $script:StepNote = "already $psAfter"
-    }
-
-    # 0x8A15002B (-1978335189) = "no applicable upgrade": that's a win, not an error.
-    if ($wingetExit -ne 0 -and $wingetExit -ne -1978335189 -and -not $psAfter) {
-        $script:StepStatus = 'WARN'
-        $script:StepNote   = "winget exit code $wingetExit"
-    }
-}
-
-
-# --- Scoop --------------------------------------------------------------------
-
-Invoke-Step 'Scoop buckets' -Vibe 'refreshing the plug' {
-    if (-not (Test-Command 'scoop')) { $script:StepStatus = 'SKIP'; $script:StepNote = 'scoop not installed'; return }
-    # Refresh bucket manifests so Scoop knows about the latest available versions
-    scoop update
-}
-
-Invoke-Step 'Scoop apps' -Vibe 'every app getting a glow-up' {
-    if (-not (Test-Command 'scoop')) { $script:StepStatus = 'SKIP'; $script:StepNote = 'scoop not installed'; return }
-    # Update all installed Scoop apps
-    scoop update *
-}
-
-Invoke-Step 'Scoop cleanup' -Vibe 'throwing out the old fits' {
-    if (-not (Test-Command 'scoop')) { $script:StepStatus = 'SKIP'; $script:StepNote = 'scoop not installed'; return }
-    # Remove old versions of apps that were updated (frees disk space)
-    scoop cleanup *
-    # Clear the download cache (installers Scoop kept after installing)
-    scoop cache rm *
-}
-
-
-# --- Global npm packages (Windows) --------------------------------------------
-#
-# `scoop update *` upgrades Node.js itself, but never the packages installed
-# into it with `npm install -g` (opencode, etc.). Those stay frozen at their
-# first-install version unless updated here.
-
-Invoke-Step 'Global npm packages (Windows)' -Vibe 'un-fossilising your npm -g packages' {
-    if (-not (Test-Command 'npm')) { $script:StepStatus = 'SKIP'; $script:StepNote = 'npm not on PATH'; return }
-
-    Write-Host "   Outdated before update:" -ForegroundColor Gray
-    # `npm outdated` exits 1 when it finds something; that's expected here.
-    npm outdated -g
-    npm update -g
-    if ($LASTEXITCODE -ne 0) {
-        $script:StepStatus = 'WARN'
-        $script:StepNote   = "npm exit code $LASTEXITCODE"
-    }
-}
-
-
-# --- WSL Ubuntu ---------------------------------------------------------------
-#
-# Writes a bash script to /tmp/wsl-update.sh inside Ubuntu, executes it,
-# then removes it. Writing to a file (rather than piping via stdin or using
-# bash -c) keeps stdin connected to the terminal so sudo can prompt for a
-# password normally, while avoiding all CRLF and quoting issues.
-#
-# Steps performed inside Ubuntu:
-#   1. Suppress ESM nag         -- disable apt-news/esm-cache + pro config
-#                                  (idempotent, no-ops after first run)
-#   2. apt update               -- refresh package index
-#   3. apt upgrade              -- upgrade installed packages
-#   4. apt dist-upgrade         -- upgrade kernel + handle dependency changes
-#   5. apt autoremove           -- remove obsolete packages
-#   6. nvm install --lts        -- install/upgrade to the latest Node.js LTS
-#   7. nvm use --lts            -- switch to it
-#   8. brew update/upgrade/cleanup -- skipped gracefully if not installed
-
-# Single-quoted @' '@ means PowerShell does zero interpolation.
-$wslScript = @'
-#!/bin/bash
-set -e
-
-# Suppress Ubuntu Pro / ESM advertisement permanently.
-# apt -qq intentionally does NOT suppress this (confirmed Ubuntu bug #1992026).
-# Disabling these two services is the correct permanent fix.
-sudo systemctl disable --now apt-news.service esm-cache.service 2>/dev/null || true
-sudo pro config set apt_news=false 2>/dev/null || true
-
-# Update packages
-sudo apt update -q
-sudo apt upgrade -y
-sudo apt dist-upgrade -y
-sudo apt autoremove -y
-
-# Node.js via nvm
-source ~/.nvm/nvm.sh
-nvm install --lts
-nvm use --lts
-
-# Homebrew
-# Added to PATH explicitly -- non-interactive shell skips ~/.bashrc
-export PATH="/home/linuxbrew/.linuxbrew/bin:/home/linuxbrew/.linuxbrew/sbin:$PATH"
-if command -v brew > /dev/null 2>&1; then
-    # Each brew step is guarded with `|| true` so a single broken upstream
-    # formula/cask definition (e.g. a cask shipped with a nil sha256) cannot
-    # abort the whole script via `set -e`.
-    #
-    # Formulae and casks are upgraded SEPARATELY on purpose: a bare
-    # `brew upgrade` evaluates every installed cask up front, so one invalid
-    # cask definition makes it error out before upgrading anything at all.
-    # Splitting them means a broken cask only blocks the cask step -- all
-    # outdated formulae still upgrade.
-    brew update || true
-    brew upgrade --formula || true
-    brew upgrade --cask || true
-    brew cleanup || true
-else
-    echo "   Homebrew not found in WSL -- skipping brew update."
-fi
-'@
-
-Invoke-Step 'WSL Ubuntu (apt + nvm + brew)' -Vibe 'the Linux side hits the gym (sudo may ask for your password, not sus)' {
-    # Write script to a temp file inside WSL, run it, then clean up.
-    # --cd ~ starts each invocation in the Linux home directory. Without it WSL
-    # tries to translate the launching Windows CWD (e.g. C:\updateWithPS) into
-    # /mnt/c/updateWithPS and chdir there, which prints a harmless but noisy
-    # "chdir(...) failed 5" (access denied) before falling back to home.
-    $wslScript | wsl -d Ubuntu --cd ~ -- bash -c "tr -d '\r' > /tmp/wsl-update.sh && chmod +x /tmp/wsl-update.sh"
-    wsl -d Ubuntu --cd ~ -- bash /tmp/wsl-update.sh
-    $wslExit = $LASTEXITCODE
-    wsl -d Ubuntu --cd ~ -- bash -c "rm -f /tmp/wsl-update.sh"
-
-    if ($wslExit -ne 0) {
-        $script:StepStatus = 'FAIL'
-        $script:StepNote   = "bash exit code $wslExit (scroll up for the apt/nvm error)"
-    }
-}
-
-
-# --- Ubuntu Release Check -----------------------------------------------------
-#
-# Checks if a new Ubuntu release is available (e.g. 22.04 -> 24.04).
-# Does NOT upgrade automatically -- release upgrades are interactive and
-# can break things, so this just notifies you to do it manually when ready.
-
-Invoke-Step 'Ubuntu release check' -Vibe 'is there a new Ubuntu era?' {
-    $releaseCheck = wsl -d Ubuntu --cd ~ -- bash -c "sudo do-release-upgrade -c 2>&1"
-
-    if ($releaseCheck -match "New release") {
-        Write-Host "   !! A new Ubuntu release is available. Upgrade manually when ready:" -ForegroundColor Yellow
-        Write-Host "      wsl -d Ubuntu -- sudo do-release-upgrade" -ForegroundColor Yellow
-        $script:StepStatus = 'WARN'
-        $script:StepNote   = 'new release available -- upgrade by hand'
-    } else {
-        Write-Host "   Ubuntu is up to date (no new release available)." -ForegroundColor Green
-    }
+foreach ($step in $steps) {
+    Invoke-Step $step.Name $step.Action -Vibe $step.Vibe
 }
 
 

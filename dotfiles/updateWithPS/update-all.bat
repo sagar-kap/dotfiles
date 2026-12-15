@@ -12,7 +12,7 @@
 ::
 :: Usage:
 ::   Just double-click this file.
-::   Keep it in the same folder as update-all.ps1.
+::   Keep it in the same folder as update-all.ps1 and wsl-update.sh.
 :: ==============================================================================
 
 :: %~dp0 resolves to the folder this .bat file lives in,
