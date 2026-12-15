@@ -88,7 +88,7 @@ It expects a WSL distro named `Ubuntu`.
 ## 🚀 Starship prompt
 
 ```text
- ninja @ dojo …/dotfiles via  main
+ you @ battlestation …/dotfiles via  main
 ```
 
 OS icon, user, host, the current folder (shortened to its last part), git branch and git status.
